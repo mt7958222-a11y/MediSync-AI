@@ -1,0 +1,18 @@
+spring:
+  application:
+    name: medisync-ai
+  data:
+    mongodb:
+      uri: ${MONGODB_URI:mongodb://localhost:27017/medisync}
+      auto-index-creation: true   # unique batch and email indexes
+server:
+  port: 8080
+medisync:
+  jwt:
+    secret: ${JWT_SECRET:dev-only-secret-change-me-dev-only-secret-change-me}
+    expiration-minutes: 480
+  cors-origins: ${CORS_ORIGINS:http://localhost:5173}
+  seed: ${MEDISYNC_SEED:true}          # loads SIMULATED demo data when the database is empty
+  forecast-window-days: 30
+  min-remaining-shelf-days: 14         # shelf life a transferred batch must still have on arrival
+  transport-km-per-day: 300            # simple transit-time assumption

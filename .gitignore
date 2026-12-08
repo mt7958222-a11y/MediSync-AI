@@ -1,0 +1,15 @@
+.env
+node_modules/
+dist/
+target/
+.idea/
+.vscode/
+*.log
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Environment
+.env
