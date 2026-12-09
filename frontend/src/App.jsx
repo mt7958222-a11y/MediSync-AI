@@ -23,65 +23,170 @@ import UserManagement from './pages/UserManagement.jsx';
 function Protected({ children }) {
   const { user } = useAuth();
 
-  return user
-    ? <Layout>{children}</Layout>
-    : <Navigate to="/login" replace />;
+  return user ? (
+    <Layout>{children}</Layout>
+  ) : (
+    <Navigate to="/login" replace />
+  );
 }
 
 export default function App() {
   return (
     <Routes>
+      {/* Authentication */}
       <Route path="/login" element={<Login />} />
 
-      <Route path="/" element={<Protected><Dashboard /></Protected>} />
+      {/* Dashboard */}
+      <Route
+        path="/"
+        element={
+          <Protected>
+            <Dashboard />
+          </Protected>
+        }
+      />
 
-      <Route path="/hospitals" element={<Protected><Hospitals /></Protected>} />
+      {/* Facilities */}
+      <Route
+        path="/hospitals"
+        element={
+          <Protected>
+            <Hospitals />
+          </Protected>
+        }
+      />
 
-      <Route path="/medicines" element={<Protected><Medicines /></Protected>} />
+      {/* Medicines */}
+      <Route
+        path="/medicines"
+        element={
+          <Protected>
+            <Medicines />
+          </Protected>
+        }
+      />
 
-      <Route path="/inventory" element={<Protected><Inventory /></Protected>} />
+      {/* Inventory */}
+      <Route
+        path="/inventory"
+        element={
+          <Protected>
+            <Inventory />
+          </Protected>
+        }
+      />
 
-      <Route path="/predictions" element={<Protected><Predictions /></Protected>} />
+      {/* Predictions */}
+      <Route
+        path="/predictions"
+        element={
+          <Protected>
+            <Predictions />
+          </Protected>
+        }
+      />
 
-      <Route path="/redistribution" element={<Protected><Redistribution /></Protected>} />
+      {/* AI / ML Forecast */}
+      <Route
+        path="/ml-forecast"
+        element={
+          <Protected>
+            <MlForecast />
+          </Protected>
+        }
+      />
 
-      <Route path="/procurement" element={<Protected><Procurement /></Protected>} />
+      {/* Redistribution */}
+      <Route
+        path="/redistribution"
+        element={
+          <Protected>
+            <Redistribution />
+          </Protected>
+        }
+      />
 
-      <Route path="/consumption" element={<Protected><Consumption /></Protected>} />
+      {/* Procurement */}
+      <Route
+        path="/procurement"
+        element={
+          <Protected>
+            <Procurement />
+          </Protected>
+        }
+      />
 
-      <Route path="/stock-movements" element={<Protected><StockMovements /></Protected>} />
+      {/* Consumption */}
+      <Route
+        path="/consumption"
+        element={
+          <Protected>
+            <Consumption />
+          </Protected>
+        }
+      />
 
-      <Route path="/suppliers" element={<Protected><Suppliers /></Protected>} />
+      {/* Stock Movements */}
+      <Route
+        path="/stock-movements"
+        element={
+          <Protected>
+            <StockMovements />
+          </Protected>
+        }
+      />
 
+      {/* Suppliers */}
+      <Route
+        path="/suppliers"
+        element={
+          <Protected>
+            <Suppliers />
+          </Protected>
+        }
+      />
+
+      {/* Supplier Analytics */}
       <Route
         path="/supplier-performance"
-        element={<Protected><SupplierPerformance /></Protected>}
+        element={
+          <Protected>
+            <SupplierPerformance />
+          </Protected>
+        }
       />
-      <Route
-  path="/reports"
-  element={
-    <Protected>
-      <Reports />
-    </Protected>
-  }
-/>
-<Route
-  path="/ml-forecast"
-  element={<Protected><MlForecast /></Protected>}
-/>
-<Route
-  path="/user-management"
-  element={
-    <Protected>
-      <UserManagement />
-    </Protected>
-  }
-/>
-      <Route
-  path="/notifications"
-  element={<Protected><Notifications /></Protected>}
-/>
 
+      {/* Notifications */}
+      <Route
+        path="/notifications"
+        element={
+          <Protected>
+            <Notifications />
+          </Protected>
+        }
+      />
+
+      {/* Reports */}
+      <Route
+        path="/reports"
+        element={
+          <Protected>
+            <Reports />
+          </Protected>
+        }
+      />
+
+      {/* User Management */}
+      <Route
+        path="/user-management"
+        element={
+          <Protected>
+            <UserManagement />
+          </Protected>
+        }
+      />
+
+      {/* Invalid Routes */}
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

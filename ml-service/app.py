@@ -1,27 +1,25 @@
 import logging
 import os
-
 from datetime import date, timedelta
 
 import pandas as pd
-
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 from pymongo import MongoClient
 from sklearn.ensemble import RandomForestRegressor
 
 
-# --------------------------------------------------
+# ==================================================
 # LOGGING
-# --------------------------------------------------
+# ==================================================
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("medisync-ml")
 
 
-# --------------------------------------------------
-# MONGODB
-# --------------------------------------------------
+# ==================================================
+# MONGODB CONFIGURATION
+# ==================================================
 
 MONGO_URI = os.getenv(
     "MONGO_URI",
@@ -37,20 +35,20 @@ db = client["medisync"]
 consumption_collection = db["consumption_records"]
 
 
-# --------------------------------------------------
-# FASTAPI
-# --------------------------------------------------
+# ==================================================
+# FASTAPI APPLICATION
+# ==================================================
 
 app = FastAPI(
     title="MediSync AI - ML Service",
     description="Medicine demand forecasting and evaluation",
-    version="1.2.0"
+    version="1.3.0"
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # REQUEST MODELS
-# --------------------------------------------------
+# ==================================================
 
 class Consumption(BaseModel):
     date: date
@@ -62,9 +60,25 @@ class ForecastRequest(BaseModel):
     forecast_days: int = Field(default=7, ge=1, le=30)
 
 
-# --------------------------------------------------
-# HELPER: VALIDATE HISTORY
-# --------------------------------------------------
+# ==================================================
+# MODEL FEATURES
+# ==================================================
+
+FEATURES = [
+    "lag_1",
+    "lag_2",
+    "lag_3",
+    "rolling_mean_3",
+    "rolling_mean_7",
+    "day_of_week",
+    "month",
+    "trend"
+]
+
+
+# ==================================================
+# HISTORY VALIDATION
+# ==================================================
 
 def validate_history(records):
 
@@ -74,7 +88,10 @@ def validate_history(records):
             detail="At least 10 historical daily records are required."
         )
 
-    records = sorted(records, key=lambda item: item.date)
+    records = sorted(
+        records,
+        key=lambda item: item.date
+    )
 
     dates = [item.date for item in records]
 
@@ -86,18 +103,26 @@ def validate_history(records):
 
     for index in range(1, len(dates)):
 
-        if (dates[index] - dates[index - 1]).days != 1:
+        difference = (
+            dates[index] - dates[index - 1]
+        ).days
+
+        if difference != 1:
             raise HTTPException(
                 status_code=400,
-                detail="Historical records must contain consecutive daily dates."
+                detail=(
+                    "Historical records must contain consecutive "
+                    "daily dates. Missing dates must be resolved "
+                    "before forecasting."
+                )
             )
 
     return records
 
 
-# --------------------------------------------------
-# HELPER: FEATURE ENGINEERING
-# --------------------------------------------------
+# ==================================================
+# FEATURE ENGINEERING
+# ==================================================
 
 def create_features(records):
 
@@ -109,39 +134,99 @@ def create_features(records):
         for item in records
     ])
 
-    df = df.sort_values("date").reset_index(drop=True)
+    df = df.sort_values(
+        "date"
+    ).reset_index(drop=True)
 
+    dates = pd.to_datetime(df["date"])
+
+    # Lag features
     df["lag_1"] = df["quantity"].shift(1)
     df["lag_2"] = df["quantity"].shift(2)
+    df["lag_3"] = df["quantity"].shift(3)
 
+    previous_quantity = df["quantity"].shift(1)
+
+    # Rolling averages
     df["rolling_mean_3"] = (
-        df["quantity"].shift(1).rolling(3).mean()
+        previous_quantity.rolling(
+            window=3,
+            min_periods=3
+        ).mean()
     )
 
-    df["day_of_week"] = (
-        pd.to_datetime(df["date"]).dt.dayofweek
+    df["rolling_mean_7"] = (
+        previous_quantity.rolling(
+            window=7,
+            min_periods=3
+        ).mean()
     )
+
+    # Calendar features
+    df["day_of_week"] = dates.dt.dayofweek
+    df["month"] = dates.dt.month
+
+    # Trend feature
+    df["trend"] = range(len(df))
 
     return df
 
 
-# --------------------------------------------------
-# HELPER: CREATE MODEL
-# --------------------------------------------------
+# ==================================================
+# PREDICTION INPUT
+# ==================================================
+
+def build_prediction_row(
+    history,
+    next_date,
+    trend_index
+):
+
+    recent_3 = history[-3:]
+    recent_7 = history[-7:]
+
+    return pd.DataFrame(
+        [{
+            "lag_1": history[-1],
+            "lag_2": history[-2],
+            "lag_3": history[-3],
+
+            "rolling_mean_3": (
+                sum(recent_3) / len(recent_3)
+            ),
+
+            "rolling_mean_7": (
+                sum(recent_7) / len(recent_7)
+            ),
+
+            "day_of_week": next_date.weekday(),
+            "month": next_date.month,
+            "trend": trend_index
+        }],
+        columns=FEATURES
+    )
+
+
+# ==================================================
+# RANDOM FOREST MODEL
+# ==================================================
 
 def create_model():
 
     return RandomForestRegressor(
-        n_estimators=100,
+        n_estimators=200,
         random_state=42,
-        max_depth=5,
-        min_samples_leaf=1
+        max_depth=6,
+        min_samples_split=4,
+        min_samples_leaf=2,
+        max_features=1.0,
+        n_jobs=-1
     )
 
 
-# --------------------------------------------------
-# HELPER: GENERATE FORECAST
-# --------------------------------------------------
+# ==================================================
+# FORECAST ENGINE
+# ==================================================
 
 def generate_forecast(records, forecast_days):
 
@@ -149,41 +234,53 @@ def generate_forecast(records, forecast_days):
 
     df = create_features(records)
 
-    training = df.dropna().copy()
+    training = df.dropna(
+        subset=FEATURES
+    ).copy()
 
-    features = [
-        "lag_1",
-        "lag_2",
-        "rolling_mean_3",
-        "day_of_week"
-    ]
+    if len(training) < 5:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Not enough usable feature rows "
+                "to train the forecasting model."
+            )
+        )
 
     model = create_model()
 
     model.fit(
-        training[features],
+        training[FEATURES],
         training["quantity"]
     )
 
-    history = df["quantity"].tolist()
+    history = (
+        df["quantity"]
+        .astype(float)
+        .tolist()
+    )
+
     last_date = df["date"].iloc[-1]
 
     predictions = []
 
-    for _ in range(forecast_days):
+    for step in range(forecast_days):
 
-        next_date = last_date + timedelta(days=1)
+        next_date = (
+            last_date + timedelta(days=1)
+        )
 
-        input_data = pd.DataFrame([{
-            "lag_1": history[-1],
-            "lag_2": history[-2],
-            "rolling_mean_3": sum(history[-3:]) / 3,
-            "day_of_week": next_date.weekday()
-        }])
+        input_data = build_prediction_row(
+            history=history,
+            next_date=next_date,
+            trend_index=len(records) + step
+        )
 
         predicted = max(
-            0,
-            float(model.predict(input_data)[0])
+            0.0,
+            float(
+                model.predict(input_data)[0]
+            )
         )
 
         predictions.append({
@@ -192,46 +289,173 @@ def generate_forecast(records, forecast_days):
         })
 
         history.append(predicted)
+
         last_date = next_date
+
+    total_demand = sum(
+        item["predictedDemand"]
+        for item in predictions
+    )
 
     return {
         "model": "Random Forest",
+        "modelVersion": "1.3.0",
         "forecastDays": forecast_days,
         "predictions": predictions,
+        "totalPredictedDemand": round(
+            total_demand, 2
+        ),
+        "averageDailyDemand": round(
+            total_demand / forecast_days, 2
+        ),
         "trainingRecords": len(training),
-        "historicalRecords": len(records)
+        "historicalRecords": len(records),
+        "featuresUsed": FEATURES
     }
 
 
-# --------------------------------------------------
-# HOME
-# --------------------------------------------------
+# ==================================================
+# MONGODB DATA HELPERS
+# ==================================================
+
+def get_actual_daily_records(
+    hospital_id,
+    medicine_id
+):
+
+    pipeline = [
+
+        {
+            "$match": {
+                "hospitalId": hospital_id,
+                "medicineId": medicine_id,
+                "simulated": False
+            }
+        },
+
+        {
+            "$group": {
+                "_id": {
+                    "$dateToString": {
+                        "format": "%Y-%m-%d",
+                        "date": "$date",
+                        "timezone": "Asia/Kolkata"
+                    }
+                },
+
+                "quantity": {
+                    "$sum": "$quantityUsed"
+                }
+            }
+        },
+
+        {
+            "$sort": {
+                "_id": 1
+            }
+        }
+    ]
+
+    results = list(
+        consumption_collection.aggregate(pipeline)
+    )
+
+    return [
+        Consumption(
+            date=date.fromisoformat(item["_id"]),
+            quantity=int(item["quantity"])
+        )
+        for item in results
+    ]
+
+
+# ==================================================
+# INSUFFICIENT DATA RESPONSE
+# ==================================================
+
+def insufficient_data_response(
+    hospital_id,
+    medicine_id,
+    available,
+    required,
+    message
+):
+
+    return {
+        "status": "INSUFFICIENT_DATA",
+        "dataSource": "ACTUAL_MONGODB_RECORDS",
+        "hospitalId": hospital_id,
+        "medicineId": medicine_id,
+        "availableDailyRecords": available,
+        "requiredDailyRecords": required,
+        "message": message
+    }
+
+
+# ==================================================
+# EVALUATION METRICS
+# ==================================================
+
+def calculate_metrics(
+    actual_values,
+    predicted_values
+):
+
+    actual = pd.Series(
+        actual_values,
+        dtype="float64"
+    )
+
+    predicted = pd.Series(
+        predicted_values,
+        dtype="float64"
+    )
+
+    mae = (
+        actual - predicted
+    ).abs().mean()
+
+    rmse = (
+        ((actual - predicted) ** 2).mean()
+    ) ** 0.5
+
+    return {
+        "mae": round(float(mae), 2),
+        "rmse": round(float(rmse), 2)
+    }
+
+
+# ==================================================
+# HOME ROUTE
+# ==================================================
 
 @app.get("/")
 def home():
 
     return {
         "message": "MediSync AI ML Service is running",
-        "status": "ACTIVE"
+        "status": "ACTIVE",
+        "version": "1.3.0"
     }
 
 
-# --------------------------------------------------
-# HEALTH
-# --------------------------------------------------
+# ==================================================
+# HEALTH CHECK
+# ==================================================
 
 @app.get("/health")
 def health():
 
     return {
         "status": "UP",
-        "service": "MediSync AI ML"
+        "service": "MediSync AI ML",
+        "version": "1.3.0"
     }
 
 
-# --------------------------------------------------
+# ==================================================
 # DATABASE CHECK
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/db-check")
 def db_check():
@@ -244,12 +468,16 @@ def db_check():
             "status": "CONNECTED",
             "database": "medisync",
             "collection": "consumption_records",
-            "totalRecords": consumption_collection.count_documents({})
+            "totalRecords": (
+                consumption_collection.count_documents({})
+            )
         }
 
     except Exception:
 
-        logger.exception("MongoDB connection failed")
+        logger.exception(
+            "MongoDB connection failed"
+        )
 
         raise HTTPException(
             status_code=503,
@@ -257,9 +485,9 @@ def db_check():
         )
 
 
-# --------------------------------------------------
+# ==================================================
 # ACTUAL DATA SUMMARY
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/actual-data-summary")
 def actual_data_summary():
@@ -267,16 +495,19 @@ def actual_data_summary():
     try:
 
         pipeline = [
+
             {
                 "$match": {
                     "simulated": False
                 }
             },
+
             {
                 "$group": {
                     "_id": {
                         "hospitalId": "$hospitalId",
                         "medicineId": "$medicineId",
+
                         "date": {
                             "$dateToString": {
                                 "format": "%Y-%m-%d",
@@ -285,14 +516,17 @@ def actual_data_summary():
                             }
                         }
                     },
+
                     "totalQuantity": {
                         "$sum": "$quantityUsed"
                     },
+
                     "recordCount": {
                         "$sum": 1
                     }
                 }
             },
+
             {
                 "$sort": {
                     "_id.date": 1
@@ -305,13 +539,27 @@ def actual_data_summary():
         )
 
         records = [
+
             {
-                "hospitalId": str(item["_id"]["hospitalId"]),
-                "medicineId": str(item["_id"]["medicineId"]),
+                "hospitalId": str(
+                    item["_id"]["hospitalId"]
+                ),
+
+                "medicineId": str(
+                    item["_id"]["medicineId"]
+                ),
+
                 "date": item["_id"]["date"],
-                "quantityUsed": item["totalQuantity"],
-                "sourceRecords": item["recordCount"]
+
+                "quantityUsed": (
+                    item["totalQuantity"]
+                ),
+
+                "sourceRecords": (
+                    item["recordCount"]
+                )
             }
+
             for item in results
         ]
 
@@ -324,17 +572,22 @@ def actual_data_summary():
 
     except Exception:
 
-        logger.exception("Actual data summary failed")
+        logger.exception(
+            "Actual data summary failed"
+        )
 
         raise HTTPException(
             status_code=500,
-            detail="Unable to retrieve actual consumption records."
+            detail=(
+                "Unable to retrieve actual "
+                "consumption records."
+            )
         )
 
 
-# --------------------------------------------------
+# ==================================================
 # FORECAST FROM REQUEST HISTORY
-# --------------------------------------------------
+# ==================================================
 
 @app.post("/forecast")
 def forecast(request: ForecastRequest):
@@ -345,9 +598,9 @@ def forecast(request: ForecastRequest):
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # FORECAST FROM MONGODB
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/forecast-from-db")
 def forecast_from_db(
@@ -356,66 +609,35 @@ def forecast_from_db(
 
     medicine_id: str = Query(min_length=1),
 
-    forecast_days: int = Query(default=7, ge=1, le=30)
-
+    forecast_days: int = Query(
+        default=7,
+        ge=1,
+        le=30
+    )
 ):
 
     try:
 
-        pipeline = [
-            {
-                "$match": {
-                    "hospitalId": hospital_id,
-                    "medicineId": medicine_id,
-                    "simulated": False
-                }
-            },
-            {
-                "$group": {
-                    "_id": {
-                        "$dateToString": {
-                            "format": "%Y-%m-%d",
-                            "date": "$date",
-                            "timezone": "Asia/Kolkata"
-                        }
-                    },
-                    "quantity": {
-                        "$sum": "$quantityUsed"
-                    }
-                }
-            },
-            {
-                "$sort": {
-                    "_id": 1
-                }
-            }
-        ]
-
-        results = list(
-            consumption_collection.aggregate(pipeline)
+        history = get_actual_daily_records(
+            hospital_id,
+            medicine_id
         )
 
-        if len(results) < 10:
+        if len(history) < 10:
 
-            return {
-                "status": "INSUFFICIENT_DATA",
-                "dataSource": "ACTUAL_MONGODB_RECORDS",
-                "hospitalId": hospital_id,
-                "medicineId": medicine_id,
-                "availableDailyRecords": len(results),
-                "requiredDailyRecords": 10,
-                "message": "At least 10 actual daily records are required."
-            }
-
-        history = [
-            Consumption(
-                date=date.fromisoformat(item["_id"]),
-                quantity=int(item["quantity"])
+            return insufficient_data_response(
+                hospital_id,
+                medicine_id,
+                len(history),
+                10,
+                (
+                    "At least 10 actual daily "
+                    "records are required."
+                )
             )
-            for item in results
-        ]
 
         try:
+
             result = generate_forecast(
                 history,
                 forecast_days
@@ -425,15 +647,13 @@ def forecast_from_db(
 
             if exc.status_code == 400:
 
-                return {
-                    "status": "INSUFFICIENT_DATA",
-                    "dataSource": "ACTUAL_MONGODB_RECORDS",
-                    "hospitalId": hospital_id,
-                    "medicineId": medicine_id,
-                    "availableDailyRecords": len(history),
-                    "requiredDailyRecords": 10,
-                    "message": exc.detail
-                }
+                return insufficient_data_response(
+                    hospital_id,
+                    medicine_id,
+                    len(history),
+                    10,
+                    exc.detail
+                )
 
             raise
 
@@ -450,7 +670,9 @@ def forecast_from_db(
 
     except Exception:
 
-        logger.exception("Database forecast failed")
+        logger.exception(
+            "Database forecast failed"
+        )
 
         raise HTTPException(
             status_code=500,
@@ -458,9 +680,9 @@ def forecast_from_db(
         )
 
 
-# --------------------------------------------------
-# ML MODEL EVALUATION FROM MONGODB
-# --------------------------------------------------
+# ==================================================
+# MODEL EVALUATION FROM MONGODB
+# ==================================================
 
 @app.get("/evaluation-from-db")
 def evaluation_from_db(
@@ -468,191 +690,201 @@ def evaluation_from_db(
     hospital_id: str = Query(min_length=1),
 
     medicine_id: str = Query(min_length=1)
-
 ):
 
     try:
 
-        pipeline = [
-            {
-                "$match": {
-                    "hospitalId": hospital_id,
-                    "medicineId": medicine_id,
-                    "simulated": False
-                }
-            },
-            {
-                "$group": {
-                    "_id": {
-                        "$dateToString": {
-                            "format": "%Y-%m-%d",
-                            "date": "$date",
-                            "timezone": "Asia/Kolkata"
-                        }
-                    },
-                    "quantity": {
-                        "$sum": "$quantityUsed"
-                    }
-                }
-            },
-            {
-                "$sort": {
-                    "_id": 1
-                }
-            }
-        ]
-
-        results = list(
-            consumption_collection.aggregate(pipeline)
+        history = get_actual_daily_records(
+            hospital_id,
+            medicine_id
         )
 
         required_records = 15
 
-        if len(results) < required_records:
+        if len(history) < required_records:
 
-            return {
-                "status": "INSUFFICIENT_DATA",
-                "dataSource": "ACTUAL_MONGODB_RECORDS",
-                "hospitalId": hospital_id,
-                "medicineId": medicine_id,
-                "availableDailyRecords": len(results),
-                "requiredDailyRecords": required_records,
-                "message": (
-                    "At least 15 actual daily records are required "
-                    "for chronological model evaluation."
+            return insufficient_data_response(
+                hospital_id,
+                medicine_id,
+                len(history),
+                required_records,
+                (
+                    "At least 15 actual daily records "
+                    "are required for chronological "
+                    "model evaluation."
                 )
-            }
-
-        history = [
-            Consumption(
-                date=date.fromisoformat(item["_id"]),
-                quantity=int(item["quantity"])
             )
-            for item in results
-        ]
 
-        # Validate consecutive dates.
+        try:
 
-        history = validate_history(history)
+            history = validate_history(history)
 
-        # Chronological holdout:
-        # First 70% for training, remaining 30% for testing.
+        except HTTPException as exc:
 
-        split_index = int(len(history) * 0.7)
+            return insufficient_data_response(
+                hospital_id,
+                medicine_id,
+                len(history),
+                required_records,
+                exc.detail
+            )
 
-        if split_index < 10 or len(history) - split_index < 3:
-
-            return {
-                "status": "INSUFFICIENT_DATA",
-                "dataSource": "ACTUAL_MONGODB_RECORDS",
-                "availableDailyRecords": len(history),
-                "requiredDailyRecords": required_records,
-                "message": "Not enough records for training and testing."
-            }
+        # Chronological 70/30 split
+        split_index = int(
+            len(history) * 0.7
+        )
 
         training_records = history[:split_index]
+
         testing_records = history[split_index:]
 
-        training_df = create_features(training_records)
+        training_df = create_features(
+            training_records
+        )
 
-        training_df = training_df.dropna().copy()
+        training_df = training_df.dropna(
+            subset=FEATURES
+        ).copy()
 
-        features = [
-            "lag_1",
-            "lag_2",
-            "rolling_mean_3",
-            "day_of_week"
-        ]
+        if (
+            len(training_df) < 5
+            or len(testing_records) < 3
+        ):
+
+            return insufficient_data_response(
+                hospital_id,
+                medicine_id,
+                len(history),
+                required_records,
+                (
+                    "Not enough usable records for "
+                    "chronological training and testing."
+                )
+            )
 
         model = create_model()
 
         model.fit(
-            training_df[features],
+            training_df[FEATURES],
             training_df["quantity"]
         )
 
         actual_values = []
         predicted_values = []
+        baseline_values = []
+
         comparison = []
 
-        # Walk-forward evaluation:
-        # Each prediction uses only actual observations
-        # available before that test date.
-
         observed_history = [
-            item.quantity for item in training_records
+            float(item.quantity)
+            for item in training_records
         ]
 
-        for item in testing_records:
+        for index, item in enumerate(testing_records):
 
-            input_data = pd.DataFrame([{
-                "lag_1": observed_history[-1],
-                "lag_2": observed_history[-2],
-                "rolling_mean_3": sum(observed_history[-3:]) / 3,
-                "day_of_week": item.date.weekday()
-            }])
+            input_data = build_prediction_row(
+                history=observed_history,
+                next_date=item.date,
+                trend_index=split_index + index
+            )
 
             predicted = max(
-                0,
-                float(model.predict(input_data)[0])
+                0.0,
+                float(
+                    model.predict(input_data)[0]
+                )
             )
 
             actual = float(item.quantity)
 
+            baseline = observed_history[-1]
+
             actual_values.append(actual)
             predicted_values.append(predicted)
+            baseline_values.append(baseline)
 
             comparison.append({
+
                 "date": item.date.isoformat(),
+
+                # Existing frontend compatibility
+                "actual": round(actual, 2),
+
+                "predicted": round(predicted, 2),
+
+                # Descriptive aliases
                 "actualDemand": round(actual, 2),
-                "predictedDemand": round(predicted, 2)
+
+                "predictedDemand": round(predicted, 2),
+
+                "baselineDemand": round(baseline, 2)
             })
 
+            # Walk-forward evaluation
             observed_history.append(actual)
 
-        actual_series = pd.Series(actual_values)
-        predicted_series = pd.Series(predicted_values)
-
-        mae = float(
-            (actual_series - predicted_series).abs().mean()
+        model_metrics = calculate_metrics(
+            actual_values,
+            predicted_values
         )
 
-        rmse = float(
-            ((actual_series - predicted_series) ** 2).mean() ** 0.5
+        baseline_metrics = calculate_metrics(
+            actual_values,
+            baseline_values
         )
 
         return {
+
             "status": "SUCCESS",
+
             "dataSource": "ACTUAL_MONGODB_RECORDS",
+
             "model": "Random Forest",
+
             "hospitalId": hospital_id,
+
             "medicineId": medicine_id,
-            "evaluationMethod": "CHRONOLOGICAL_HOLDOUT",
+
+            "evaluationMethod": (
+                "CHRONOLOGICAL_HOLDOUT_WALK_FORWARD"
+            ),
+
             "totalHistoricalRecords": len(history),
+
             "trainingRecords": len(training_records),
+
+            "usableTrainingRecords": len(training_df),
+
             "testingRecords": len(testing_records),
-            "mae": round(mae, 2),
-            "rmse": round(rmse, 2),
+
+            # Existing frontend compatibility
+            "testRecords": len(testing_records),
+
+            "mae": model_metrics["mae"],
+
+            "rmse": model_metrics["rmse"],
+
+            "metrics": {
+
+                "randomForest": model_metrics,
+
+                "lastValueBaseline": baseline_metrics
+            },
+
             "comparison": comparison
         }
 
-    except HTTPException as exc:
-
-        if exc.status_code == 400:
-
-            return {
-                "status": "INSUFFICIENT_DATA",
-                "dataSource": "ACTUAL_MONGODB_RECORDS",
-                "message": exc.detail
-            }
-
+    except HTTPException:
         raise
 
     except Exception:
 
-        logger.exception("Model evaluation failed")
+        logger.exception(
+            "Model evaluation failed"
+        )
 
         raise HTTPException(
             status_code=500,
             detail="Unable to evaluate the ML model."
         )
+    

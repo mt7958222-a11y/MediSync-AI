@@ -5,6 +5,7 @@ const links = [
   ['/notifications', '🔔 Notifications'],
   ['/inventory', 'Inventory'],
   ['/predictions', 'Predictions'],
+  ['/ml-forecast', '🤖 ML Forecast'],
   ['/redistribution', 'Redistribution'],
   ['/procurement', 'Procurement'],
   ['/suppliers', 'Suppliers'],
@@ -26,7 +27,7 @@ export default function Sidebar() {
           to={to}
           end={to === '/'}
           className={({ isActive }) =>
-            `block px-3 py-2 rounded text-sm ${
+            `block px-3 py-2 rounded text-sm transition-colors ${
               isActive
                 ? 'bg-brand-light text-brand-dark font-semibold'
                 : 'text-slate-600 hover:bg-slate-100'

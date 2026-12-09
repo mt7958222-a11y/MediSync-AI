@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../services/api.js';
 import { Bar } from 'react-chartjs-2';
+import ReactMarkdown from 'react-markdown';
 
 import {
   Chart as ChartJS,
@@ -31,6 +32,9 @@ export default function MlForecast() {
 
   const [result, setResult] = useState(null);
   const [evaluation, setEvaluation] = useState(null);
+  const [geminiInsights, setGeminiInsights] = useState(null);
+  const [geminiLoading, setGeminiLoading] = useState(false);
+  const [geminiError, setGeminiError] = useState('');
 
   const [loading, setLoading] = useState(false);
   const [evaluationLoading, setEvaluationLoading] = useState(false);
@@ -157,6 +161,37 @@ export default function MlForecast() {
     }
   };
 
+  // Generate inventory insights using Google Gemini
+  const handleGeminiInsights = async () => {
+    if (!medicineId || !hospitalId) return;
+
+    setGeminiLoading(true);
+    setGeminiError('');
+    setGeminiInsights(null);
+
+    try {
+      const data = await api.geminiInsights(
+        hospitalId,
+        medicineId
+      );
+
+      if (data?.status !== 'SUCCESS') {
+        throw new Error(
+          data?.message ||
+          'Gemini could not generate insights.'
+        );
+      }
+
+      setGeminiInsights(data);
+    } catch (err) {
+      setGeminiError(
+        err.message || 'Gemini AI request failed.'
+      );
+    } finally {
+      setGeminiLoading(false);
+    }
+  };
+
   // Selected hospital and medicine
   const selectedMedicine = medicines.find(
     (m) => String(m.id) === String(medicineId)
@@ -183,7 +218,9 @@ export default function MlForecast() {
   // Evaluation response handling
   const evaluationStatus = evaluation?.status || '';
 
-  const comparisonRecords = Array.isArray(evaluation?.comparison)
+  const comparisonRecords = Array.isArray(
+    evaluation?.comparison
+  )
     ? evaluation.comparison
     : Array.isArray(evaluation?.records)
       ? evaluation.records
@@ -205,7 +242,8 @@ export default function MlForecast() {
   // Actual vs Predicted chart
   const evaluationChartData = {
     labels: comparisonRecords.map(
-      (record) => record.date || `Test ${comparisonRecords.indexOf(record) + 1}`
+      (record, index) =>
+        record.date || `Test ${index + 1}`
     ),
 
     datasets: [
@@ -289,6 +327,16 @@ export default function MlForecast() {
     ],
   };
 
+  // Format Gemini response for Markdown rendering
+  const formattedGeminiInsights =
+    typeof geminiInsights?.insights === 'string'
+      ? geminiInsights.insights.replace(/\\([#*`])/g, '$1')
+      : JSON.stringify(
+          geminiInsights?.insights ?? '',
+          null,
+          2
+        );
+
   if (dataLoading) {
     return (
       <div className="p-6">
@@ -342,6 +390,8 @@ export default function MlForecast() {
                 setResult(null);
                 setEvaluation(null);
                 setEvaluationError('');
+                setGeminiInsights(null);
+                setGeminiError('');
               }}
               required
               className="w-full rounded-lg border p-3"
@@ -376,6 +426,8 @@ export default function MlForecast() {
                 setResult(null);
                 setEvaluation(null);
                 setEvaluationError('');
+                setGeminiInsights(null);
+                setGeminiError('');
               }}
               required
               className="w-full rounded-lg border p-3"
@@ -443,8 +495,150 @@ export default function MlForecast() {
               : 'Evaluate ML Model'}
           </button>
 
+          <button
+            type="button"
+            onClick={handleGeminiInsights}
+            disabled={
+              geminiLoading || !medicineId || !hospitalId
+            }
+            className="rounded-lg border border-violet-600 px-6 py-3 font-medium text-violet-700 hover:bg-violet-50 disabled:opacity-50"
+          >
+            {geminiLoading
+              ? 'Generating AI Insights...'
+              : 'Generate Gemini Insights'}
+          </button>
+
         </div>
       </form>
+
+      {/* GOOGLE GEMINI INVENTORY INSIGHTS */}
+      {(geminiLoading || geminiError || geminiInsights) && (
+        <section className="rounded-2xl border border-violet-200 bg-white p-6 shadow-sm space-y-4">
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-bold text-brand-dark">
+                Google Gemini AI Insights
+              </h2>
+
+              <p className="mt-1 text-sm text-slate-500">
+                AI-generated explanation of the selected medicine's current inventory.
+              </p>
+            </div>
+
+            {geminiInsights && (
+              <span className="rounded-full bg-violet-100 px-3 py-1 text-sm font-medium text-violet-800">
+                {geminiInsights.provider || 'Google Gemini'} · {geminiInsights.model || 'AI'}
+              </span>
+            )}
+          </div>
+
+          {geminiLoading && (
+            <p className="text-slate-500">
+              Gemini is analyzing the inventory data...
+            </p>
+          )}
+
+          {geminiError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-red-700">
+              {geminiError}
+            </div>
+          )}
+
+          {geminiInsights && (
+            <>
+
+              {/* INVENTORY INFORMATION */}
+              {geminiInsights.inventoryData && (
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+
+                  {[
+                    [
+                      'Available Stock',
+                      geminiInsights.inventoryData.availableStock,
+                    ],
+                    [
+                      'Expired Stock',
+                      geminiInsights.inventoryData.expiredStock,
+                    ],
+                    [
+                      'Expiring in 30 Days',
+                      geminiInsights.inventoryData.expiringWithin30Days,
+                    ],
+                    [
+                      'Lead Time (Days)',
+                      geminiInsights.inventoryData.supplierLeadTimeDays,
+                    ],
+                  ].map(([label, value]) => (
+                    <div
+                      key={label}
+                      className="rounded-xl bg-slate-50 p-4"
+                    >
+                      <p className="text-sm text-slate-500">
+                        {label}
+                      </p>
+
+                      <p className="mt-2 text-2xl font-bold text-brand-dark">
+                        {Number(value ?? 0).toLocaleString()}
+                      </p>
+                    </div>
+                  ))}
+
+                </div>
+              )}
+
+              {/* GEMINI MARKDOWN ANALYSIS */}
+              <div className="rounded-xl border border-violet-100 bg-violet-50/50 p-5">
+
+                <h3 className="font-semibold text-violet-900">
+                  AI Analysis & Recommendations
+                </h3>
+
+                <div
+                  className="
+                    mt-4 text-sm leading-7 text-slate-700
+                    [&_h1]:mb-3 [&_h1]:mt-5 [&_h1]:text-2xl [&_h1]:font-bold
+                    [&_h2]:mb-3 [&_h2]:mt-5 [&_h2]:text-xl [&_h2]:font-bold
+                    [&_h3]:mb-2 [&_h3]:mt-4 [&_h3]:text-lg [&_h3]:font-semibold
+                    [&_p]:mb-3
+                    [&_ul]:mb-4 [&_ul]:list-disc [&_ul]:pl-6
+                    [&_ol]:mb-4 [&_ol]:list-decimal [&_ol]:pl-6
+                    [&_li]:mb-1
+                    [&_strong]:font-bold [&_strong]:text-slate-900
+                    [&_code]:rounded [&_code]:bg-slate-200 [&_code]:px-1
+                  "
+                >
+
+                  <ReactMarkdown>
+                    {formattedGeminiInsights}
+                  </ReactMarkdown>
+
+                </div>
+
+              </div>
+
+              <p className="text-xs text-slate-500">
+                AI output is decision support only. Verify inventory records and follow authorised procurement and stock-control procedures.
+              </p>
+
+              {/* GEMINI TECHNICAL RESPONSE */}
+              <details className="rounded-xl border p-4">
+
+                <summary className="cursor-pointer font-semibold">
+                  Gemini Technical Response
+                </summary>
+
+                <pre className="mt-4 overflow-auto rounded-lg bg-slate-900 p-4 text-sm text-green-300">
+                  {JSON.stringify(geminiInsights, null, 2)}
+                </pre>
+
+              </details>
+
+            </>
+          )}
+
+        </section>
+      )}
 
       {/* MODEL EVALUATION */}
       {(evaluation || evaluationError || evaluationLoading) && (
@@ -543,6 +737,7 @@ export default function MlForecast() {
 
           {hasValidMetrics && (
             <>
+
               {/* METRICS */}
               <div className="grid gap-4 sm:grid-cols-3">
 
@@ -668,6 +863,7 @@ export default function MlForecast() {
       {/* FORECAST RESULTS */}
       {result && (
         <>
+
           <div className="grid gap-4 md:grid-cols-2">
 
             <div className="rounded-xl border bg-white p-5 shadow-sm">
@@ -794,6 +990,7 @@ export default function MlForecast() {
             </pre>
 
           </details>
+
         </>
       )}
 
@@ -861,6 +1058,7 @@ export default function MlForecast() {
                       {hospital.name}
                     </option>
                   ))}
+
                 </select>
               </div>
 
@@ -888,6 +1086,7 @@ export default function MlForecast() {
                       {medicine.name}
                     </option>
                   ))}
+
                 </select>
               </div>
 

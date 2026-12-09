@@ -174,4 +174,13 @@ updateUserStatus: (id, active) =>
 
   return request(`/api/ml/evaluation?${params.toString()}`);
 },
+  // Gemini AI Insights API
+  geminiInsights: (hospitalId, medicineId) => {
+    const params = new URLSearchParams({
+      hospitalId,
+      medicineId,
+    });
+
+    return request(`/api/ai/insights?${params.toString()}`);
+  },
 };
