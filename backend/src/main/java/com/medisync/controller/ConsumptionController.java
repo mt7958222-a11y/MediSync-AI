@@ -1,6 +1,7 @@
 package com.medisync.controller;
 
 import com.medisync.entity.ConsumptionRecord;
+import com.medisync.entity.Hospital;
 import com.medisync.repository.ConsumptionRecordRepository;
 import com.medisync.repository.HospitalRepository;
 import com.medisync.repository.MedicineRepository;
@@ -42,36 +43,46 @@ public class ConsumptionController {
     @ResponseStatus(HttpStatus.CREATED)
     public ConsumptionRecord create(@RequestBody ConsumptionRecord record) {
 
-        if (record.getHospitalId() == null || record.getHospitalId().isBlank()) {
+        if (record.getHospitalId() == null
+                || record.getHospitalId().isBlank()) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST, "Hospital is required");
         }
 
         access.assertHospitalAccess(record.getHospitalId());
 
-        if (!hospitals.existsById(record.getHospitalId())) {
+        Hospital hospital = hospitals.findById(record.getHospitalId())
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Hospital not found"));
+
+        if (hospital.getSimulated() == null) {
             throw new ResponseStatusException(
-                    HttpStatus.NOT_FOUND, "Hospital not found");
+                    HttpStatus.CONFLICT,
+                    "Hospital data classification is not configured");
         }
 
-        if (record.getMedicineId() == null || record.getMedicineId().isBlank()
+        if (record.getMedicineId() == null
+                || record.getMedicineId().isBlank()
                 || !medicines.existsById(record.getMedicineId())) {
             throw new ResponseStatusException(
                     HttpStatus.NOT_FOUND, "Medicine not found");
         }
 
-        if (record.getDate() == null || record.getDate().isAfter(LocalDate.now())) {
+        if (record.getDate() == null
+                || record.getDate().isAfter(LocalDate.now())) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST, "Invalid consumption date");
         }
 
         if (record.getQuantityUsed() <= 0) {
             throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST, "Consumption quantity must be positive");
+                    HttpStatus.BAD_REQUEST,
+                    "Consumption quantity must be positive");
         }
 
+        // Never trust the simulated value supplied by the frontend.
         record.setId(null);
-        record.setSimulated(false);
+        record.setSimulated(hospital.getSimulated());
 
         return records.save(record);
     }

@@ -143,7 +143,9 @@ export const api = {
       body: record,
     }),
     getUsers: () => request('/api/admin/users'),
-
+    // Actual historical consumption data
+actualDataSummary: () =>
+  request('/api/ml/actual-data-summary'),
 createUser: (user) =>
   request('/api/admin/users', {
     method: 'POST',
@@ -154,4 +156,22 @@ updateUserStatus: (id, active) =>
   request(`/api/admin/users/${id}/status?active=${active}`, {
     method: 'PATCH'
   }),
+    // Python ML Forecast API
+  mlForecast: (medicineId, hospitalId, forecastDays = 7) => {
+    const params = new URLSearchParams({
+      medicineId,
+      hospitalId,
+      forecastDays: String(forecastDays),
+    });
+
+    return request(`/api/ml/forecast?${params.toString()}`);
+  },
+  mlEvaluation: (medicineId, hospitalId) => {
+  const params = new URLSearchParams({
+    medicineId,
+    hospitalId,
+  });
+
+  return request(`/api/ml/evaluation?${params.toString()}`);
+},
 };

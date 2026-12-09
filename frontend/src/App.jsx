@@ -6,6 +6,7 @@ import Layout from './components/Layout.jsx';
 import Login from './pages/Login.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import Hospitals from './pages/Hospitals.jsx';
+import MlForecast from './pages/MlForecast.jsx';
 import Medicines from './pages/Medicines.jsx';
 import Inventory from './pages/Inventory.jsx';
 import Predictions from './pages/Predictions.jsx';
@@ -63,6 +64,10 @@ export default function App() {
       <Reports />
     </Protected>
   }
+/>
+<Route
+  path="/ml-forecast"
+  element={<Protected><MlForecast /></Protected>}
 />
 <Route
   path="/user-management"
