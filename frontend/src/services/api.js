@@ -1,6 +1,6 @@
 // Thin REST client. JWT is stored in localStorage for the demo.
 const TOKEN_KEY = 'medisync.token';
-
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://medisync-ai-1-k4rh.onrender.com';
 export const tokenStore = {
   get: () => localStorage.getItem(TOKEN_KEY),
   set: (t) => localStorage.setItem(TOKEN_KEY, t),
@@ -16,7 +16,7 @@ async function request(path, { method = 'GET', body } = {}) {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(`${API_BASE_URL}${path}`, {
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,
