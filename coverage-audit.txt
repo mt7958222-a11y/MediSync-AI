@@ -1,0 +1,834 @@
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\intelligence\DemandForecastService.java ==========
+package com.medisync.intelligence;
+
+import com.medisync.entity.ConsumptionRecord;
+import com.medisync.repository.ConsumptionRecordRepository;
+import com.medisync.util.DateUtils;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import java.util.List;
+
+/** Baseline demand estimate: average daily consumption over a trailing window. */
+@Service
+@RequiredArgsConstructor
+public class DemandForecastService {
+    private final ConsumptionRecordRepository records;
+
+    @Value("${medisync.forecast-window-days:30}")
+    private int windowDays;
+
+    public double averageDailyConsumption(String hospitalId, String medicineId) {
+        var from = DateUtils.today().minusDays(windowDays);
+        return average(records.findByHospitalIdAndMedicineIdAndDateGreaterThanEqual(hospitalId, medicineId, from), windowDays);
+    }
+
+    public static double average(List<ConsumptionRecord> list, int windowDays) {
+        if (windowDays <= 0) return 0;
+        long total = list.stream().mapToLong(ConsumptionRecord::getQuantityUsed).sum();
+        return (double) total / windowDays;
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\intelligence\ExplanationService.java ==========
+package com.medisync.intelligence;
+
+import com.medisync.enums.RiskLevel;
+import org.springframework.stereotype.Service;
+import java.util.Locale;
+
+/**
+ * Deterministic, template-based explanations of calculated results.
+ * An optional LLM (Spring AI / Gemini) could rephrase these strings later;
+ * it must never change the numbers or approval rules.
+ */
+@Service
+public class ExplanationService {
+
+    public String stockout(String medicine, int usable, double avgDaily, Double cover, int lead, int safety, RiskLevel level) {
+        if (cover == null) {
+            return String.format(Locale.ROOT, "No recent consumption recorded for %s; %d usable units on hand, so stock cover cannot be estimated.", medicine, usable);
+        }
+        return String.format(Locale.ROOT,
+                "%d usable units of %s at about %.1f per day gives %.1f days of cover. Supplier lead time is %d days plus %d safety days (%d needed), so risk is %s.",
+                usable, medicine, avgDaily, cover, lead, safety, lead + safety, level);
+    }
+
+    public String expired(String medicine, String batch) {
+        return String.format("Batch %s of %s is past its expiry date and must not be used or transferred.", batch, medicine);
+    }
+
+    public String expiry(String medicine, String batch, long daysToExpiry, Double daysToConsume) {
+        if (daysToConsume == null) {
+            return String.format(Locale.ROOT, "Batch %s of %s expires in %d days and there is no recent demand to consume it.", batch, medicine, daysToExpiry);
+        }
+        return String.format(Locale.ROOT,
+                "Batch %s of %s expires in %d days, but at current demand (first-expiry-first-out) it would take about %.0f days to use it.",
+                batch, medicine, daysToExpiry, daysToConsume);
+    }
+
+    public String transfer(String medicine, String source, String destination, int qty, double km, int transitDays, long daysToExpiry) {
+        return String.format(Locale.ROOT,
+                "%s has stock above its forecast demand and safety stock. Moving %d units of %s to %s (%.0f km, ~%d day transit) leaves %d days of shelf life on arrival. Proposal only: requires authorised approval.",
+                source, qty, medicine, destination, km, transitDays, daysToExpiry - transitDays);
+    }
+
+    public String procurement(String medicine, int target, int usable, int qty) {
+        return String.format("Target stock for %s is %d units; %d usable on hand and none confirmed incoming, so about %d units should be ordered.", medicine, target, usable, qty);
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\intelligence\RiskScoreService.java ==========
+package com.medisync.intelligence;
+
+import com.medisync.enums.RiskLevel;
+import org.springframework.stereotype.Service;
+
+@Service
+public class RiskScoreService {
+    /**
+     * CRITICAL: cover shorter than supplier lead time (cannot be restocked in time)
+     * HIGH:     cover shorter than lead time + safety buffer
+     * MEDIUM:   within 1.5x of lead time + safety buffer
+     * LOW:      otherwise (or no measurable demand)
+     */
+    public RiskLevel classify(Double daysOfCover, int leadTimeDays, int safetyDays) {
+        if (daysOfCover == null) return RiskLevel.LOW;
+        double required = leadTimeDays + safetyDays;
+        if (daysOfCover < leadTimeDays) return RiskLevel.CRITICAL;
+        if (daysOfCover < required) return RiskLevel.HIGH;
+        if (daysOfCover < required * 1.5) return RiskLevel.MEDIUM;
+        return RiskLevel.LOW;
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\intelligence\SafetyStockService.java ==========
+package com.medisync.intelligence;
+
+import com.medisync.entity.Medicine;
+import org.springframework.stereotype.Service;
+
+@Service
+public class SafetyStockService {
+    public double safetyStock(double avgDaily, Medicine medicine) {
+        return avgDaily * medicine.getSafetyStockDays();
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\intelligence\ScenarioSimulationService.java ==========
+package com.medisync.intelligence;
+
+import org.springframework.stereotype.Service;
+
+/** What-if support: scale forecast demand (e.g. 1.5 = +50% demand surge). */
+@Service
+public class ScenarioSimulationService {
+    public double apply(double avgDaily, double multiplier) {
+        if (multiplier <= 0 || multiplier > 10) throw new IllegalArgumentException("demandMultiplier must be between 0 and 10");
+        return avgDaily * multiplier;
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\intelligence\TransferMatchingService.java ==========
+package com.medisync.intelligence;
+
+import com.medisync.dto.StockoutPredictionDTO;
+import com.medisync.dto.TransferRecommendationDTO;
+import com.medisync.entity.*;
+import com.medisync.enums.RiskLevel;
+import com.medisync.repository.*;
+import com.medisync.service.StockoutPredictionService;
+import com.medisync.util.DataValidationUtils;
+import com.medisync.util.DateUtils;
+import com.medisync.util.GeoUtils;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import java.time.LocalDate;
+import java.util.*;
+import java.util.stream.Collectors;
+
+/**
+ * Matches facilities at CRITICAL/HIGH stockout risk with nearby facilities holding surplus.
+ * Surplus = usable stock - (forecast demand over lead time + safety stock). Nearest source first, FEFO batches.
+ * Output is a proposal only; nothing moves until authorised staff approve.
+ */
+@Service
+@RequiredArgsConstructor
+public class TransferMatchingService {
+    private final HospitalRepository hospitals;
+    private final MedicineRepository medicines;
+    private final InventoryBatchRepository batches;
+    private final DemandForecastService demand;
+    private final SafetyStockService safety;
+    private final StockoutPredictionService stockout;
+    private final ExplanationService explain;
+
+    @Value("${medisync.min-remaining-shelf-days:14}") private int minRemainingShelfDays;
+    @Value("${medisync.transport-km-per-day:300}") private double kmPerDay;
+
+    public int minRemainingShelfDays() { return minRemainingShelfDays; }
+
+    public int transitDays(double km) { return (int) Math.max(1, Math.ceil(km / kmPerDay)); }
+
+    /** Units a facility can give away without dropping below forecast lead-time demand plus safety stock. */
+    public int surplus(String hospitalId, Medicine m) {
+        int usable = stockout.usableQuantity(hospitalId, m.getId());
+        double avg = demand.averageDailyConsumption(hospitalId, m.getId());
+        double required = avg * m.getSupplierLeadTimeDays() + safety.safetyStock(avg, m);
+        return (int) Math.floor(usable - required);
+    }
+
+    public List<TransferRecommendationDTO> recommend() {
+        List<TransferRecommendationDTO> out = new ArrayList<>();
+        Map<String, Medicine> med = medicines.findAll().stream().collect(Collectors.toMap(Medicine::getId, m -> m));
+        List<Hospital> active = hospitals.findAll().stream().filter(Hospital::isActive).toList();
+        Map<String, Integer> allocated = new HashMap<>();   // source|medicine -> units already promised
+        LocalDate today = DateUtils.today();
+
+        for (StockoutPredictionDTO p : stockout.predictAll(1.0, null)) {
+            if (p.riskLevel() != RiskLevel.CRITICAL && p.riskLevel() != RiskLevel.HIGH) continue;
+            Medicine m = med.get(p.medicineId());
+            Hospital dest = active.stream().filter(h -> h.getId().equals(p.hospitalId())).findFirst().orElse(null);
+            if (m == null || dest == null) continue;
+
+            double avg = demand.averageDailyConsumption(dest.getId(), m.getId());
+            int need = (int) Math.ceil(avg * (m.getSupplierLeadTimeDays() + m.getSafetyStockDays()) - p.usableQuantity());
+            if (need <= 0) continue;
+
+            List<Hospital> sources = active.stream().filter(h -> !h.getId().equals(dest.getId()))
+                    .sorted(Comparator.comparingDouble(h -> GeoUtils.distanceKm(dest.getLatitude(), dest.getLongitude(), h.getLatitude(), h.getLongitude())))
+                    .toList();
+
+            for (Hospital src : sources) {
+                if (need <= 0) break;
+                String key = src.getId() + "|" + m.getId();
+                int available = surplus(src.getId(), m) - allocated.getOrDefault(key, 0);
+                if (available <= 0) continue;
+                double km = GeoUtils.distanceKm(dest.getLatitude(), dest.getLongitude(), src.getLatitude(), src.getLongitude());
+                int transit = transitDays(km);
+
+                List<InventoryBatch> fefo = batches.findByHospitalIdAndMedicineId(src.getId(), m.getId()).stream()
+                        .filter(b -> DataValidationUtils.isUsable(b, today))
+                        .filter(b -> DateUtils.daysUntil(b.getExpiryDate()) >= transit + minRemainingShelfDays)
+                        .sorted(Comparator.comparing(InventoryBatch::getExpiryDate)).toList();
+
+                for (InventoryBatch b : fefo) {
+                    if (need <= 0 || available <= 0) break;
+                    int qty = Math.min(Math.min(need, available), b.getQuantity());
+                    if (qty <= 0) continue;
+                    long daysToExpiry = DateUtils.daysUntil(b.getExpiryDate());
+                    out.add(new TransferRecommendationDTO(src.getId(), src.getName(), dest.getId(), dest.getName(), m.getId(), m.getName(),
+                            b.getId(), b.getBatchNumber(), qty, Math.round(km * 10) / 10.0,
+                            explain.transfer(m.getName(), src.getName(), dest.getName(), qty, km, transit, daysToExpiry)));
+                    need -= qty;
+                    available -= qty;
+                    allocated.merge(key, qty, Integer::sum);
+                }
+            }
+        }
+        return out;
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\test\java\com\medisync\intelligence\DemandForecastServiceTest.java ==========
+package com.medisync.intelligence;
+
+import com.medisync.entity.ConsumptionRecord;
+import org.junit.jupiter.api.Test;
+import java.util.List;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class DemandForecastServiceTest {
+    @Test
+    void averagesOverTheWindow() {
+        var rows = List.of(ConsumptionRecord.builder().quantityUsed(30).build(), ConsumptionRecord.builder().quantityUsed(60).build());
+        assertEquals(3.0, DemandForecastService.average(rows, 30), 0.0001);
+    }
+
+    @Test
+    void emptyHistoryGivesZero() { assertEquals(0.0, DemandForecastService.average(List.of(), 30)); }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\test\java\com\medisync\intelligence\RiskScoreServiceTest.java ==========
+package com.medisync.intelligence;
+
+import com.medisync.enums.RiskLevel;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class RiskScoreServiceTest {
+    private final RiskScoreService risk = new RiskScoreService();
+
+    @Test void coverShorterThanLeadTimeIsCritical() { assertEquals(RiskLevel.CRITICAL, risk.classify(2.5, 5, 3)); }
+    @Test void coverWithinLeadPlusSafetyIsHigh()    { assertEquals(RiskLevel.HIGH, risk.classify(6.0, 5, 3)); }
+    @Test void coverNearThresholdIsMedium()         { assertEquals(RiskLevel.MEDIUM, risk.classify(10.0, 5, 3)); }
+    @Test void comfortableCoverIsLow()              { assertEquals(RiskLevel.LOW, risk.classify(30.0, 5, 3)); }
+    @Test void noDemandIsLow()                      { assertEquals(RiskLevel.LOW, risk.classify(null, 5, 3)); }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\security\AuthUser.java ==========
+package com.medisync.security;
+
+import com.medisync.enums.UserRole;
+
+/** Authenticated principal carried in the security context (built from the JWT). */
+public record AuthUser(String id, String email, UserRole role, String hospitalId) {}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\security\JwtAuthFilter.java ==========
+package com.medisync.security;
+
+import com.medisync.entity.User;
+import com.medisync.repository.UserRepository;
+import io.jsonwebtoken.JwtException;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+import java.util.List;
+
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class JwtAuthFilter extends OncePerRequestFilter {
+
+    private final JwtService jwt;
+    private final UserRepository users;
+
+    @Override
+    protected void doFilterInternal(
+            HttpServletRequest req,
+            HttpServletResponse res,
+            FilterChain chain
+    ) throws ServletException, IOException {
+
+        String header = req.getHeader("Authorization");
+
+        if (header == null || !header.startsWith("Bearer ")) {
+
+            log.warn("JWT authentication failed: Authorization header missing or invalid");
+
+            chain.doFilter(req, res);
+            return;
+        }
+
+        String token = header.substring(7);
+
+        try {
+
+            // Validate JWT token
+            AuthUser tokenUser = jwt.parse(token);
+
+            if (tokenUser.id() == null || tokenUser.id().isBlank()) {
+                log.error("JWT authentication failed: User ID missing in token");
+                SecurityContextHolder.clearContext();
+
+                chain.doFilter(req, res);
+                return;
+            }
+
+            // Find user in MongoDB
+            User user = users.findById(tokenUser.id())
+                    .filter(User::isActive)
+                    .orElse(null);
+
+            if (user == null) {
+
+                log.error("JWT authentication failed: User not found or inactive");
+
+                SecurityContextHolder.clearContext();
+
+            } else {
+
+                AuthUser authUser = new AuthUser(
+                        user.getId(),
+                        user.getEmail(),
+                        user.getRole(),
+                        user.getHospitalId()
+                );
+
+                var authentication =
+                        new UsernamePasswordAuthenticationToken(
+                                authUser,
+                                null,
+                                List.of(
+                                        new SimpleGrantedAuthority(
+                                                "ROLE_" + user.getRole().name()
+                                        )
+                                )
+                        );
+
+                SecurityContextHolder.getContext()
+                        .setAuthentication(authentication);
+
+                log.info("JWT authentication successful for user ID: {}",
+                        user.getId());
+            }
+
+        } catch (JwtException | IllegalArgumentException e) {
+
+            log.error("JWT validation failed: {} - {}",
+                    e.getClass().getSimpleName(),
+                    e.getMessage());
+
+            SecurityContextHolder.clearContext();
+        }
+
+        chain.doFilter(req, res);
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\security\JwtService.java ==========
+package com.medisync.security;
+
+import com.medisync.entity.User;
+import com.medisync.enums.UserRole;
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import javax.crypto.SecretKey;
+import java.nio.charset.StandardCharsets;
+import java.util.Date;
+
+@Service
+public class JwtService {
+    private final SecretKey key;
+    private final long expirationMinutes;
+
+    public JwtService(@Value("${medisync.jwt.secret}") String secret,
+                      @Value("${medisync.jwt.expiration-minutes:480}") long expirationMinutes) {
+        this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+        this.expirationMinutes = expirationMinutes;
+    }
+
+    public String generate(User u) {
+        long now = System.currentTimeMillis();
+        return Jwts.builder()
+                .subject(u.getId())
+                .claim("email", u.getEmail())
+                .claim("role", u.getRole().name())
+                .claim("hospitalId", u.getHospitalId())
+                .issuedAt(new Date(now))
+                .expiration(new Date(now + expirationMinutes * 60_000))
+                .signWith(key)
+                .compact();
+    }
+
+    /** Throws io.jsonwebtoken.JwtException if the token is invalid or expired. */
+    public AuthUser parse(String token) {
+        Claims c = Jwts.parser().verifyWith(key).build().parseSignedClaims(token).getPayload();
+        return new AuthUser(c.getSubject(), c.get("email", String.class),
+                UserRole.valueOf(c.get("role", String.class)), c.get("hospitalId", String.class));
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\exception\GlobalExceptionHandler.java ==========
+package com.medisync.exception;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import java.time.Instant;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+@RestControllerAdvice
+public class GlobalExceptionHandler {
+
+    private ResponseEntity<Map<String, Object>> body(HttpStatus status, String message) {
+        return ResponseEntity.status(status).body(Map.of(
+                "timestamp", Instant.now().toString(),
+                "status", status.value(),
+                "error", status.getReasonPhrase(),
+                "message", message));
+    }
+
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity<Map<String, Object>> notFound(ResourceNotFoundException e) { return body(HttpStatus.NOT_FOUND, e.getMessage()); }
+
+    @ExceptionHandler(InvalidInventoryOperationException.class)
+    public ResponseEntity<Map<String, Object>> invalid(InvalidInventoryOperationException e) { return body(HttpStatus.UNPROCESSABLE_ENTITY, e.getMessage()); }
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<Map<String, Object>> validation(MethodArgumentNotValidException e) {
+        String msg = e.getBindingResult().getFieldErrors().stream()
+                .map(f -> f.getField() + " " + f.getDefaultMessage()).collect(Collectors.joining("; "));
+        return body(HttpStatus.BAD_REQUEST, msg);
+    }
+
+    @ExceptionHandler(BadCredentialsException.class)
+    public ResponseEntity<Map<String, Object>> badCredentials(BadCredentialsException e) { return body(HttpStatus.UNAUTHORIZED, "Invalid email or password"); }
+
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<Map<String, Object>> denied(AccessDeniedException e) { return body(HttpStatus.FORBIDDEN, e.getMessage()); }
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, Object>> illegal(IllegalArgumentException e) { return body(HttpStatus.BAD_REQUEST, e.getMessage()); }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\exception\InvalidInventoryOperationException.java ==========
+package com.medisync.exception;
+
+public class InvalidInventoryOperationException extends RuntimeException {
+    public InvalidInventoryOperationException(String message) { super(message); }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\exception\ResourceNotFoundException.java ==========
+package com.medisync.exception;
+
+public class ResourceNotFoundException extends RuntimeException {
+    public ResourceNotFoundException(String message) { super(message); }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\util\DataValidationUtils.java ==========
+package com.medisync.util;
+
+import com.medisync.entity.InventoryBatch;
+import com.medisync.enums.BatchStatus;
+import java.time.LocalDate;
+
+public final class DataValidationUtils {
+    private DataValidationUtils() {}
+
+    /** A batch is usable only if available (not recalled/damaged), in stock and not expired. */
+    public static boolean isUsable(InventoryBatch b, LocalDate today) {
+        return b.getStatus() == BatchStatus.AVAILABLE && b.getQuantity() > 0 && !b.getExpiryDate().isBefore(today);
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\util\DateUtils.java ==========
+package com.medisync.util;
+
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
+
+public final class DateUtils {
+    private DateUtils() {}
+    public static LocalDate today() { return LocalDate.now(); }
+    public static long daysUntil(LocalDate date) { return ChronoUnit.DAYS.between(today(), date); }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\util\GeoUtils.java ==========
+package com.medisync.util;
+
+public final class GeoUtils {
+    private GeoUtils() {}
+
+    public static double distanceKm(double lat1, double lon1, double lat2, double lon2) {
+        double r = 6371.0;
+        double dLat = Math.toRadians(lat2 - lat1), dLon = Math.toRadians(lon2 - lon1);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        return r * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\util\QuantityCalculator.java ==========
+package com.medisync.util;
+
+public final class QuantityCalculator {
+    private QuantityCalculator() {}
+
+    /** Days of cover, or null when there is no measurable demand. */
+    public static Double daysOfCover(int usableQuantity, double avgDaily) {
+        if (avgDaily <= 0) return null;
+        return usableQuantity / avgDaily;
+    }
+
+    public static double round1(double v) { return Math.round(v * 10.0) / 10.0; }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\config\CorsConfig.java ==========
+package com.medisync.config;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+import java.util.Arrays;
+import java.util.List;
+
+@Configuration
+public class CorsConfig {
+    @Bean
+    CorsConfigurationSource corsConfigurationSource(@Value("${medisync.cors-origins}") String origins) {
+        CorsConfiguration c = new CorsConfiguration();
+        c.setAllowedOrigins(Arrays.stream(origins.split(",")).map(String::trim).toList());
+        c.setAllowedMethods(List.of("GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"));
+        c.setAllowedHeaders(List.of("Authorization", "Content-Type"));
+        UrlBasedCorsConfigurationSource src = new UrlBasedCorsConfigurationSource();
+        src.registerCorsConfiguration("/**", c);
+        return src;
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\config\DataSeeder.java ==========
+package com.medisync.config;
+
+import com.medisync.entity.*;
+import com.medisync.enums.BatchStatus;
+import com.medisync.enums.UserRole;
+import com.medisync.repository.*;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.CommandLineRunner;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Component;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+
+/**
+ * Loads a reproducible, SIMULATED data set (3 facilities, 4 medicines, 30 days of consumption)
+ * designed so the demo shows a stockout, an expiry alert and a transfer match. Runs only on an empty database.
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class DataSeeder implements CommandLineRunner {
+    private final HospitalRepository hospitals;
+    private final MedicineRepository medicines;
+    private final InventoryBatchRepository batches;
+    private final ConsumptionRecordRepository consumption;
+    private final UserRepository users;
+    private final PasswordEncoder encoder;
+
+    @Value("${medisync.seed:true}") private boolean seed;
+
+    @Override
+    public void run(String... args) {
+        if (!seed || hospitals.count() > 0) return;
+        LocalDate today = LocalDate.now();
+
+        Hospital kanpur = hospitals.save(Hospital.builder().name("District Hospital Kanpur (simulated)").facilityCode("SIM-KNP-01")
+                .address("Kanpur, Uttar Pradesh").latitude(26.4499).longitude(80.3319).active(true).build());
+        Hospital unnao = hospitals.save(Hospital.builder().name("Community Health Centre Unnao (simulated)").facilityCode("SIM-UNN-02")
+                .address("Unnao, Uttar Pradesh").latitude(26.5393).longitude(80.4878).active(true).build());
+        Hospital bithoor = hospitals.save(Hospital.builder().name("Primary Health Centre Bithoor (simulated)").facilityCode("SIM-BTH-03")
+                .address("Bithoor, Uttar Pradesh").latitude(26.6140).longitude(80.2740).active(true).build());
+
+        Medicine para = med("Paracetamol", "Paracetamol", "500 mg", "Tablet", "tablet", "Analgesic", 5, 3, 21);
+        Medicine amox = med("Amoxicillin", "Amoxicillin", "500 mg", "Capsule", "capsule", "Antibiotic", 7, 4, 21);
+        Medicine ors = med("ORS", "Oral rehydration salts", "21 g", "Sachet", "sachet", "Rehydration", 4, 3, 14);
+        Medicine insulin = med("Insulin Regular", "Insulin human", "40 IU/ml", "Vial", "vial", "Antidiabetic", 10, 5, 21);
+
+        // Average daily use (units/day): Kanpur, Unnao, Bithoor
+        use(kanpur, para, 60); use(kanpur, amox, 30); use(kanpur, ors, 40); use(kanpur, insulin, 8);
+        use(unnao, para, 25);  use(unnao, amox, 15);  use(unnao, ors, 20);  use(unnao, insulin, 4);
+        use(bithoor, para, 10); use(bithoor, amox, 5); use(bithoor, ors, 8); use(bithoor, insulin, 2);
+
+        // Kanpur: paracetamol almost out (CRITICAL stockout)
+        batch(kanpur, para, "SIM-P-101", 150, today.plusDays(300));
+        batch(kanpur, amox, "SIM-A-101", 700, today.plusDays(200));
+        batch(kanpur, ors, "SIM-O-101", 900, today.plusDays(150));
+        batch(kanpur, insulin, "SIM-I-101", 120, today.plusDays(120));
+        // Unnao: large paracetamol surplus; insulin nearly out
+        batch(unnao, para, "SIM-P-201", 2500, today.plusDays(240));
+        batch(unnao, amox, "SIM-A-201", 400, today.plusDays(180));
+        batch(unnao, ors, "SIM-O-201", 300, today.plusDays(150));
+        batch(unnao, insulin, "SIM-I-201", 20, today.plusDays(100));
+        // Bithoor: slow-moving amoxicillin batch nearing expiry; spare insulin
+        batch(bithoor, para, "SIM-P-301", 400, today.plusDays(200));
+        batch(bithoor, amox, "SIM-A-301", 250, today.plusDays(25));
+        batch(bithoor, amox, "SIM-A-302", 100, today.plusDays(200));
+        batch(bithoor, ors, "SIM-O-301", 120, today.plusDays(120));
+        batch(bithoor, insulin, "SIM-I-301", 90, today.plusDays(90));
+
+        users.save(User.builder().name("Demo Admin").email("admin@medisync.local").passwordHash(encoder.encode("Admin@123"))
+                .role(UserRole.ADMIN).createdAt(Instant.now()).build());
+        users.save(User.builder().name("Kanpur Manager").email("manager.kanpur@medisync.local").passwordHash(encoder.encode("Manager@123"))
+                .role(UserRole.FACILITY_MANAGER).hospitalId(kanpur.getId()).createdAt(Instant.now()).build());
+        users.save(User.builder().name("Unnao Manager").email("manager.unnao@medisync.local").passwordHash(encoder.encode("Manager@123"))
+                .role(UserRole.FACILITY_MANAGER).hospitalId(unnao.getId()).createdAt(Instant.now()).build());
+
+        log.warn("Loaded SIMULATED demo data. Demo logins: admin@medisync.local / Admin@123, manager.kanpur@medisync.local / Manager@123. Disable with MEDISYNC_SEED=false.");
+    }
+
+    private Medicine med(String name, String generic, String strength, String form, String unit, String cat, int lead, int safety, int target) {
+        return medicines.save(Medicine.builder().name(name).genericName(generic).strength(strength).dosageForm(form).unit(unit)
+                .category(cat).supplierLeadTimeDays(lead).safetyStockDays(safety).targetStockDays(target).build());
+    }
+
+    private void batch(Hospital h, Medicine m, String number, int qty, LocalDate expiry) {
+        batches.save(InventoryBatch.builder().hospitalId(h.getId()).medicineId(m.getId()).batchNumber(number)
+                .quantity(qty).expiryDate(expiry).status(BatchStatus.AVAILABLE).updatedAt(Instant.now()).build());
+    }
+
+    private void use(Hospital h, Medicine m, int base) {
+        Random rnd = new Random((h.getFacilityCode() + m.getName()).hashCode());
+        List<ConsumptionRecord> rows = new ArrayList<>();
+        for (int d = 1; d <= 30; d++) {
+            int qty = (int) Math.round(base * (0.8 + 0.4 * rnd.nextDouble()));
+            rows.add(ConsumptionRecord.builder().hospitalId(h.getId()).medicineId(m.getId())
+                    .date(LocalDate.now().minusDays(d)).quantityUsed(qty).simulated(true).build());
+        }
+        consumption.saveAll(rows);
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\config\MongoConfig.java ==========
+package com.medisync.config;
+
+import org.springframework.context.annotation.Configuration;
+import org.springframework.data.mongodb.repository.config.EnableMongoRepositories;
+
+@Configuration
+@EnableMongoRepositories(basePackages = "com.medisync.repository")
+public class MongoConfig {
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\config\OpenApiConfig.java ==========
+package com.medisync.config;
+
+import io.swagger.v3.oas.models.Components;
+import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.info.Info;
+import io.swagger.v3.oas.models.security.SecurityRequirement;
+import io.swagger.v3.oas.models.security.SecurityScheme;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+public class OpenApiConfig {
+    @Bean
+    OpenAPI medisyncOpenApi() {
+        return new OpenAPI()
+                .info(new Info().title("MediSync AI API").version("0.1.0")
+                        .description("Medicine supply intelligence: stockout forecasts, expiry alerts, transfer and procurement proposals."))
+                .components(new Components().addSecuritySchemes("bearer",
+                        new SecurityScheme().type(SecurityScheme.Type.HTTP).scheme("bearer").bearerFormat("JWT")))
+                .addSecurityItem(new SecurityRequirement().addList("bearer"));
+    }
+}
+
+
+========== C:\Users\mt798\Downloads\MediSync-AI\MediSync-AI\backend\src\main\java\com\medisync\config\SecurityConfig.java ==========
+
+package com.medisync.config;
+
+import com.medisync.security.JwtAuthFilter;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+
+@Configuration
+@EnableMethodSecurity
+@RequiredArgsConstructor
+@Slf4j
+public class SecurityConfig {
+
+    private final JwtAuthFilter jwtAuthFilter;
+
+    @Bean
+    SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+
+        http
+            .csrf(csrf -> csrf.disable())
+
+            .cors(Customizer.withDefaults())
+
+            .sessionManagement(session ->
+                session.sessionCreationPolicy(SessionCreationPolicy.STATELESS)
+            )
+
+            .authorizeHttpRequests(auth -> auth
+
+                .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
+
+                .requestMatchers(
+                    "/api/auth/login",
+                    "/api/health",
+                    "/error",
+                    "/swagger-ui/**",
+                    "/swagger-ui.html",
+                    "/v3/api-docs/**"
+                ).permitAll()
+
+                .anyRequest().authenticated()
+            )
+
+            .exceptionHandling(exception -> exception
+                .authenticationEntryPoint((request, response, authException) -> {
+
+                    log.error(
+                        "401 UNAUTHORIZED | Method: {} | URI: {} | Reason: {}",
+                        request.getMethod(),
+                        request.getRequestURI(),
+                        authException.getMessage()
+                    );
+
+                    response.sendError(
+                        HttpStatus.UNAUTHORIZED.value(),
+                        "Authentication required"
+                    );
+                })
+            )
+
+            .addFilterBefore(
+                jwtAuthFilter,
+                UsernamePasswordAuthenticationFilter.class
+            );
+
+        return http.build();
+    }
+
+    @Bean
+    PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+}
